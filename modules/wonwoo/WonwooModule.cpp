@@ -1,12 +1,15 @@
 #include "WonwooModule.h"
+#include "Geometry.h"
+#include <iostream>
 #include <GL/glm/gtc/type_ptr.hpp>
 #include <cmath>
+#include <GL/glfw3.h>
 #include <cstddef>
 #include <random>
 #include <vector>
 
 namespace {
-// 1단계: 기본 눈 내리기. 공통 좌표계: y-up, 돔 반지름 5.
+// 2단계: 기본 눈 내리기 + 오른쪽 마우스 흔들기. 공통 좌표계: y-up, 돔 반지름 5.
 constexpr std::size_t SnowCount = 350;
 constexpr float SnowRadius = 4.8f; // 유리 표면과 약간의 간격
 constexpr float GroundY = 0.06f;  // 바닥 위에서 재생성
@@ -17,6 +20,7 @@ constexpr unsigned int SnowSeed = 2026;
 struct SnowParticle {
     glm::vec3 position;
     float fallSpeed;
+    glm::vec3 drift{0.0f}; // 흔들림으로 생기는 추가 속도
 };
 
 std::vector<SnowParticle> particles;
@@ -24,6 +28,43 @@ std::vector<Vertex> snowVertices; // 기존 위치3 + 법선3 + UV2 형식
 std::mt19937 randomEngine(SnowSeed);
 GLuint snowVAO = 0;
 GLuint snowVBO = 0;
+
+// 오른쪽 드래그 입력은 기존 GLFW 콜백을 변경하지 않고 직접 읽는다.
+bool rightWasDown = false;
+double previousMouseX = 0.0;
+float shakeStrength = 0.0f;
+float shakeDirection = 0.0f;
+
+void resetShake() {
+    rightWasDown = false;
+    previousMouseX = 0.0;
+    shakeStrength = 0.0f;
+    shakeDirection = 0.0f;
+}
+
+void updateShakeInput(float elapsed, float dt, bool enabled) {
+    GLFWwindow* window = glfwGetCurrentContext();
+    if (!window || !enabled || !glfwGetWindowAttrib(window, GLFW_FOCUSED)) {
+        resetShake();
+        return;
+    }
+    double x = 0.0, y = 0.0;
+    glfwGetCursorPos(window, &x, &y);
+    const bool down = glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS;
+    float target = 0.0f;
+    if (down && rightWasDown) {
+        // 픽셀/초: 프레임 속도에 관계없이 빠른 드래그일수록 강하게 흔들린다.
+        const float speed = static_cast<float>((x - previousMouseX) / elapsed);
+        target = glm::clamp((std::abs(speed) - 120.0f) / 1000.0f, 0.0f, 1.0f);
+        if (target > 0.0f) shakeDirection = speed > 0.0f ? 1.0f : -1.0f;
+    }
+    previousMouseX = x;
+    rightWasDown = down;
+    // 입력이 멈추면 지수적으로 감쇠한다.
+    const float rate = target > shakeStrength ? 12.0f : 2.5f;
+    shakeStrength += (target - shakeStrength) * (1.0f - std::exp(-rate * dt));
+}
+
 
 float randomFloat(float low, float high) {
     return std::uniform_real_distribution<float>(low, high)(randomEngine);
@@ -50,9 +91,174 @@ void respawn(SnowParticle& particle) {
     float y = std::sqrt(SnowRadius * SnowRadius - x*x - z*z) - 0.05f;
     particle.position = glm::vec3(x, y, z);
     particle.fallSpeed = randomFloat(0.55f, 1.5f);
+    particle.drift = glm::vec3(0.0f);
+}
+
+
+// 3단계: 공통 셰이더를 그대로 사용하는 창문/바닥 조명 표현.
+// main.cpp의 집 위치 및 창문 좌표와 일치한다.
+float snowDepth=0.0f;
+GLuint lightVAO = 0, lightVBO = 0;
+constexpr int GlowRings = 24;
+constexpr int GlowSegments = 48;
+constexpr int RingVertices = GlowSegments * 6;
+
+void initializeHouseLight() {
+    if (lightVAO) return;
+    std::vector<Vertex> vertices;
+    auto add = [&](glm::vec3 p, glm::vec3 n) {
+        vertices.push_back(Vertex{p, n, glm::vec2(0.0f)});
+    };
+    // 기존 창문 앞면 z=0.77보다 약간 앞에 배치하여 z-fighting 방지.
+    for (float x : {-1.28f, -0.3f}) {
+        const glm::vec3 a(x-.15f,.53f,.772f), b(x+.15f,.53f,.772f);
+        const glm::vec3 c(x+.15f,.83f,.772f), d(x-.15f,.83f,.772f);
+        const glm::vec3 n(0,0,1);
+        for (auto p : {a,b,c,a,c,d}) add(p,n);
+    }
+    // 바닥 윗면 y=-0.045. 집 앞에 타원형 조명 띠를 만든다.
+    auto point = [](float r, float a) {
+        return glm::vec3(-.79f + 1.25f*r*std::cos(a), -.042f,
+                         1.45f + .70f*r*std::sin(a));
+    };
+    for (int i=0; i<GlowRings; ++i) {
+        float r0=float(i)/GlowRings, r1=float(i+1)/GlowRings;
+        for (int j=0; j<GlowSegments; ++j) {
+            float a=6.2831853f*j/GlowSegments, b=6.2831853f*(j+1)/GlowSegments;
+            auto p0=point(r0,a), p1=point(r0,b), p2=point(r1,b), p3=point(r1,a);
+            for (auto p : {p0,p1,p2,p0,p2,p3}) add(p,glm::vec3(0,1,0));
+        }
+    }
+    GLint oldVAO=0, oldVBO=0;
+    glGetIntegerv(GL_VERTEX_ARRAY_BINDING,&oldVAO);
+    glGetIntegerv(GL_ARRAY_BUFFER_BINDING,&oldVBO);
+    glGenVertexArrays(1,&lightVAO); glGenBuffers(1,&lightVBO);
+    glBindVertexArray(lightVAO); glBindBuffer(GL_ARRAY_BUFFER,lightVBO);
+    glBufferData(GL_ARRAY_BUFFER,vertices.size()*sizeof(Vertex),vertices.data(),GL_STATIC_DRAW);
+    glVertexAttribPointer(0,3,GL_FLOAT,GL_FALSE,sizeof(Vertex),reinterpret_cast<void*>(offsetof(Vertex,position)));
+    glVertexAttribPointer(1,3,GL_FLOAT,GL_FALSE,sizeof(Vertex),reinterpret_cast<void*>(offsetof(Vertex,normal)));
+    glVertexAttribPointer(2,2,GL_FLOAT,GL_FALSE,sizeof(Vertex),reinterpret_cast<void*>(offsetof(Vertex,uv)));
+    glEnableVertexAttribArray(0); glEnableVertexAttribArray(1); glEnableVertexAttribArray(2);
+    glBindVertexArray(static_cast<GLuint>(oldVAO)); glBindBuffer(GL_ARRAY_BUFFER,static_cast<GLuint>(oldVBO));
+}
+
+void renderHouseLight(const RenderContext& ctx, const SceneState& state) {
+    if (!ctx.program || !lightVAO) return;
+    GLint oldProgram=0, oldVAO=0;
+    glGetIntegerv(GL_CURRENT_PROGRAM,&oldProgram);
+    glGetIntegerv(GL_VERTEX_ARRAY_BINDING,&oldVAO);
+    const GLint model=glGetUniformLocation(ctx.program,"uModel"), color=glGetUniformLocation(ctx.program,"uColor"),
+        alpha=glGetUniformLocation(ctx.program,"uAlpha"), ambient=glGetUniformLocation(ctx.program,"uAmbient");
+    if (model<0 || color<0 || alpha<0 || ambient<0) return;
+    GLfloat oldModel[16], oldColor[3], oldAlpha, oldAmbient;
+    glGetUniformfv(ctx.program,model,oldModel); glGetUniformfv(ctx.program,color,oldColor);
+    glGetUniformfv(ctx.program,alpha,&oldAlpha); glGetUniformfv(ctx.program,ambient,&oldAmbient);
+    GLboolean depthWrite; glGetBooleanv(GL_DEPTH_WRITEMASK,&depthWrite);
+    const GLboolean blend=glIsEnabled(GL_BLEND);
+    GLint sr,dr,sa,da,er,ea;
+    glGetIntegerv(GL_BLEND_SRC_RGB,&sr); glGetIntegerv(GL_BLEND_DST_RGB,&dr);
+    glGetIntegerv(GL_BLEND_SRC_ALPHA,&sa); glGetIntegerv(GL_BLEND_DST_ALPHA,&da);
+    glGetIntegerv(GL_BLEND_EQUATION_RGB,&er); glGetIntegerv(GL_BLEND_EQUATION_ALPHA,&ea);
+    glUseProgram(ctx.program); glBindVertexArray(lightVAO);
+    const glm::mat4 identity(1.0f);
+    glUniformMatrix4fv(model,1,GL_FALSE,glm::value_ptr(identity));
+    // 창문은 눈이 꺼져 있어도 L키 상태에 따라 표시한다.
+    glDisable(GL_BLEND); glDepthMask(GL_TRUE); glUniform1f(alpha,1.0f);
+    glUniform1f(ambient,state.houseLight ? 1.0f : .12f);
+    if (state.houseLight) glUniform3f(color,1.0f,.66f,.22f);
+    else glUniform3f(color,.15f,.23f,.32f);
+    glDrawArrays(GL_TRIANGLES,0,12);
+    // 실제 점광원 대신 바닥 위에 감쇠하는 따뜻한 색을 가산 합성한다.
+    if (state.houseLight) {
+        const glm::mat4 glowModel=glm::translate(glm::mat4(1.0f),glm::vec3(0,snowDepth,0));
+        glUniformMatrix4fv(model,1,GL_FALSE,glm::value_ptr(glowModel));
+        glEnable(GL_BLEND); glBlendEquation(GL_FUNC_ADD);
+        glBlendFuncSeparate(GL_SRC_ALPHA,GL_ONE,GL_ZERO,GL_ONE);
+        glDepthMask(GL_FALSE); glUniform1f(ambient,.65f);
+        glUniform3f(color,1.0f,.55f,.15f);
+        for (int i=0;i<GlowRings;++i) {
+            float r=(i+.5f)/GlowRings;
+            glUniform1f(alpha,(state.night?.48f:.13f)*(1-r)*(1-r));
+            glDrawArrays(GL_TRIANGLES,12+i*RingVertices,RingVertices);
+        }
+    }
+    glDepthMask(depthWrite); glBlendFuncSeparate(sr,dr,sa,da); glBlendEquationSeparate(er,ea);
+    if (blend) glEnable(GL_BLEND); else glDisable(GL_BLEND);
+    glUniformMatrix4fv(model,1,GL_FALSE,oldModel); glUniform3fv(color,1,oldColor);
+    glUniform1f(alpha,oldAlpha); glUniform1f(ambient,oldAmbient);
+    glBindVertexArray(static_cast<GLuint>(oldVAO)); glUseProgram(static_cast<GLuint>(oldProgram));
+}
+
+// Module-local textured surfaces: no changes to shared GLSL or Vertex.
+GLuint surfaceProgram=0, surfaceVAO[3]={}, surfaceVBO[3]={}, surfaceTex[3]={};
+GLsizei surfaceCount[3]={};
+bool accumulation=true;
+constexpr float MaxSnowDepth=.045f;
+GLuint compileSurface(GLenum type,const char* source){
+    GLuint s=glCreateShader(type); glShaderSource(s,1,&source,nullptr); glCompileShader(s);
+    GLint ok=0; glGetShaderiv(s,GL_COMPILE_STATUS,&ok);
+    if(!ok){char log[2048]={};glGetShaderInfoLog(s,2048,nullptr,log);std::cerr<<log<<'\n';glDeleteShader(s);return 0;} return s;
+}
+void initializeSurfaces(){
+    if(surfaceProgram) return;
+    const char* vs=R"GLSL(#version 330 core
+layout(location=0) in vec3 p; layout(location=1) in vec3 n; layout(location=2) in vec2 uv;
+uniform mat4 model,view,projection; out vec3 world,N; out vec2 texUV;
+void main(){vec4 w=model*vec4(p,1);world=w.xyz;N=mat3(transpose(inverse(model)))*n;texUV=uv;gl_Position=projection*view*w;}
+)GLSL";
+    const char* fs=R"GLSL(#version 330 core
+in vec3 world,N; in vec2 texUV; out vec4 color;
+uniform sampler2D tex; uniform int night, lamp, kind; uniform float depth;
+void main(){
+ vec3 normal=normalize(N); vec3 base=texture(tex,texUV).rgb;
+ if(kind==2 && depth>0.0) base=mix(base,vec3(.98,.99,1),clamp(depth/.045,0,1)*.6);
+ vec3 light=night!=0?vec3(.20,.28,.48):vec3(.40,.43,.46);
+ light+=(night!=0?vec3(.18,.22,.36):vec3(.85,.81,.72))*max(dot(normal,normalize(vec3(.4,1,.3))),0.0);
+ if(lamp!=0){for(int i=0;i<2;i++){vec3 d=vec3(i==0?-1.28:-.3,.68,.82)-world;float r=length(d);light+=vec3(1,.53,.15)*max(dot(normal,d/max(r,.001)),0.0)/(1+3*r*r)*(night!=0?1.6:.65);}}
+ color=vec4(base*light,1);
+}
+)GLSL";
+    GLuint v=compileSurface(GL_VERTEX_SHADER,vs), f=compileSurface(GL_FRAGMENT_SHADER,fs);
+    if(!v||!f){if(v)glDeleteShader(v);if(f)glDeleteShader(f);return;}
+    GLuint prog=glCreateProgram();glAttachShader(prog,v);glAttachShader(prog,f);glLinkProgram(prog);glDeleteShader(v);glDeleteShader(f);
+    GLint ok=0;glGetProgramiv(prog,GL_LINK_STATUS,&ok);if(!ok){char log[2048]={};glGetProgramInfoLog(prog,2048,nullptr,log);std::cerr<<log<<'\n';glDeleteProgram(prog);return;}surfaceProgram=prog;
+    GLint vao=0,vbo=0,active=0,tex=0,unpack=0;glGetIntegerv(GL_VERTEX_ARRAY_BINDING,&vao);glGetIntegerv(GL_ARRAY_BUFFER_BINDING,&vbo);glGetIntegerv(GL_ACTIVE_TEXTURE,&active);glActiveTexture(GL_TEXTURE0);glGetIntegerv(GL_TEXTURE_BINDING_2D,&tex);glGetIntegerv(GL_UNPACK_ALIGNMENT,&unpack);glPixelStorei(GL_UNPACK_ALIGNMENT,1);
+    std::vector<Vertex> meshes[3]={Geometry::makeBox(),Geometry::makeCone(),{}};
+    // Only the top of the original ground is covered; its side faces remain intact.
+    Vertex a{{-.5f,0,-.5f},{0,1,0},{0,0}},b{{-.5f,0,.5f},{0,1,0},{0,1}},c{{.5f,0,.5f},{0,1,0},{1,1}},d{{.5f,0,-.5f},{0,1,0},{1,0}};
+    meshes[2]={a,b,c,a,c,d};
+    glGenVertexArrays(3,surfaceVAO);glGenBuffers(3,surfaceVBO);glGenTextures(3,surfaceTex);
+    std::mt19937 rng(781);std::uniform_int_distribution<int> noise(-12,12);
+    constexpr int S=128;
+    for(int k=0;k<3;++k){
+        surfaceCount[k]=static_cast<GLsizei>(meshes[k].size());glBindVertexArray(surfaceVAO[k]);glBindBuffer(GL_ARRAY_BUFFER,surfaceVBO[k]);glBufferData(GL_ARRAY_BUFFER,meshes[k].size()*sizeof(Vertex),meshes[k].data(),GL_STATIC_DRAW);
+        glVertexAttribPointer(0,3,GL_FLOAT,GL_FALSE,sizeof(Vertex),reinterpret_cast<void*>(offsetof(Vertex,position)));glEnableVertexAttribArray(0);
+        glVertexAttribPointer(1,3,GL_FLOAT,GL_FALSE,sizeof(Vertex),reinterpret_cast<void*>(offsetof(Vertex,normal)));glEnableVertexAttribArray(1);
+        glVertexAttribPointer(2,2,GL_FLOAT,GL_FALSE,sizeof(Vertex),reinterpret_cast<void*>(offsetof(Vertex,uv)));glEnableVertexAttribArray(2);
+        std::vector<unsigned char> pixels(S*S*3);
+        for(int y=0;y<S;++y)for(int x=0;x<S;++x){int r,g,bv;int q=noise(rng);
+            if(k==0){bool seam=x%16<2;r=seam?85:160;g=seam?42:91;bv=seam?24:53;q+=int(8*std::sin(y*.35+x*.7));}
+            else if(k==1){bool seam=y%16<2 || (x+(y/16%2)*8)%16<2;r=seam?57:104;g=seam?31:54;bv=seam?27:43;}
+            else {r=224;g=235;bv=245;q/=2;}
+            int idx=(y*S+x)*3;pixels[idx]=static_cast<unsigned char>(glm::clamp(r+q,0,255));pixels[idx+1]=static_cast<unsigned char>(glm::clamp(g+q,0,255));pixels[idx+2]=static_cast<unsigned char>(glm::clamp(bv+q,0,255));}
+        glBindTexture(GL_TEXTURE_2D,surfaceTex[k]);glTexImage2D(GL_TEXTURE_2D,0,GL_RGB8,S,S,0,GL_RGB,GL_UNSIGNED_BYTE,pixels.data());glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_REPEAT);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_REPEAT);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR_MIPMAP_LINEAR);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);glGenerateMipmap(GL_TEXTURE_2D);
+    }
+    glPixelStorei(GL_UNPACK_ALIGNMENT,unpack);glBindTexture(GL_TEXTURE_2D,tex);glActiveTexture(active);glBindVertexArray(vao);glBindBuffer(GL_ARRAY_BUFFER,vbo);
+}
+void renderSurfaces(const RenderContext& ctx,const SceneState& state){
+    if(!surfaceProgram||!ctx.view||!ctx.projection)return;
+    GLint prog=0,vao=0,active=0,tex=0;glGetIntegerv(GL_CURRENT_PROGRAM,&prog);glGetIntegerv(GL_VERTEX_ARRAY_BINDING,&vao);glGetIntegerv(GL_ACTIVE_TEXTURE,&active);glActiveTexture(GL_TEXTURE0);glGetIntegerv(GL_TEXTURE_BINDING_2D,&tex);
+    GLboolean offset=glIsEnabled(GL_POLYGON_OFFSET_FILL);GLfloat factor=0,units=0;glGetFloatv(GL_POLYGON_OFFSET_FACTOR,&factor);glGetFloatv(GL_POLYGON_OFFSET_UNITS,&units);glEnable(GL_POLYGON_OFFSET_FILL);glPolygonOffset(-1,-2);
+    glUseProgram(surfaceProgram);auto loc=[](const char* n){return glGetUniformLocation(surfaceProgram,n);};
+    glUniformMatrix4fv(loc("view"),1,GL_FALSE,glm::value_ptr(*ctx.view));glUniformMatrix4fv(loc("projection"),1,GL_FALSE,glm::value_ptr(*ctx.projection));glUniform1i(loc("tex"),0);glUniform1i(loc("night"),state.night);glUniform1i(loc("lamp"),state.houseLight);glUniform1f(loc("depth"),snowDepth);
+    const glm::vec3 positions[3]={{-.8f,.55f,0},{-.8f,1.45f,0},{0,-.045f+snowDepth,0}};
+    const glm::vec3 scales[3]={{1.7f,1.1f,1.45f},{1.35f,.85f,1.3f},{9.4f,1,9.4f}};
+    for(int k=0;k<3;++k){glm::mat4 m=glm::scale(glm::translate(glm::mat4(1),positions[k]),scales[k]);glUniformMatrix4fv(loc("model"),1,GL_FALSE,glm::value_ptr(m));glUniform1i(loc("kind"),k);glBindTexture(GL_TEXTURE_2D,surfaceTex[k]);glBindVertexArray(surfaceVAO[k]);glDrawArrays(GL_TRIANGLES,0,surfaceCount[k]);}
+    glPolygonOffset(factor,units);if(!offset)glDisable(GL_POLYGON_OFFSET_FILL);glBindTexture(GL_TEXTURE_2D,tex);glActiveTexture(active);glBindVertexArray(vao);glUseProgram(prog);
 }
 
 void resetParticles() {
+    resetShake();
     randomEngine.seed(SnowSeed);
     particles.resize(SnowCount);
     snowVertices.resize(SnowCount);
@@ -63,6 +269,8 @@ void resetParticles() {
 namespace Wonwoo {
 
 void initialize(SceneState&) {
+    initializeHouseLight();
+    initializeSurfaces();
     resetParticles();
     if (snowVAO != 0) return;
 
@@ -94,22 +302,57 @@ void initialize(SceneState&) {
 }
 
 void update(SceneState& state, float deltaTime) {
-    // N키는 이미 main.cpp에서 snowEnabled를 반전한다.
-    if (!state.snowEnabled || deltaTime <= 0.0f) return;
-    // 디버거 정지 등으로 프레임 간격이 비정상적으로 길어진 경우 제한.
-    const float dt = (deltaTime > 0.1f) ? 0.1f : deltaTime;
-    for (auto& p : particles) {
-        p.position.y -= p.fallSpeed * dt;
-        if (p.position.y <= GroundY) respawn(p);
+    if (deltaTime <= 0.0f || !std::isfinite(deltaTime)) return;
+    const float dt = glm::min(deltaTime, 0.1f);
+    updateShakeInput(deltaTime, dt, state.snowEnabled);
+    if (!state.snowEnabled) {
+        for (auto& p : particles) p.drift = glm::vec3(0.0f);
+        return;
+    }
+    if (accumulation) snowDepth = glm::min(MaxSnowDepth, snowDepth + .0015f * dt);
+    const float blend = 1.0f - std::exp(-4.0f * dt);
+    for (std::size_t i = 0; i < particles.size(); ++i) {
+        auto& p = particles[i];
+        // 입자마다 다른 위상을 사용해 눈 전체가 한 덩어리로 움직이지 않게 한다.
+        const float phase = static_cast<float>(i) * 2.399963f;
+        const float t = state.timeSeconds;
+        const glm::vec3 target = shakeStrength * glm::vec3(
+            2.8f * shakeDirection + 1.6f * std::sin(phase + 5.0f*t),
+            1.2f + 2.0f * std::cos(phase + 4.0f*t),
+            2.2f * std::sin(phase + 3.0f*t));
+        p.drift += (target - p.drift) * blend;
+        p.position += (p.drift + glm::vec3(0.0f, -p.fallSpeed, 0.0f)) * dt;
+        if (p.position.y <= GroundY) {
+            respawn(p);
+            continue;
+        }
+        // 반구 벽을 넘으면 안쪽 표면으로 되돌리고 바깥 방향 속도를 반사한다.
+        const float radius = SnowRadius - 0.01f;
+        const float distanceSquared = glm::dot(p.position, p.position);
+        if (distanceSquared > radius * radius) {
+            const glm::vec3 normal = p.position / std::sqrt(distanceSquared);
+            p.position = normal * radius;
+            glm::vec3 velocity = p.drift + glm::vec3(0.0f, -p.fallSpeed, 0.0f);
+            const float outward = glm::dot(velocity, normal);
+            if (outward > 0.0f) velocity -= 1.5f * outward * normal;
+            p.drift = velocity + glm::vec3(0.0f, p.fallSpeed, 0.0f);
+            if (p.position.y <= GroundY) respawn(p);
+        }
     }
 }
 
-void onKey(SceneState&, int, int) {
+void onKey(SceneState& state, int key, int action) {
+    if (action != GLFW_PRESS && action != GLFW_REPEAT) return;
+    if (key == GLFW_KEY_LEFT_BRACKET) state.domeAlpha = glm::max(.05f, state.domeAlpha-.05f);
+    if (key == GLFW_KEY_RIGHT_BRACKET) state.domeAlpha = glm::min(.65f, state.domeAlpha+.05f);
+    if (key == GLFW_KEY_G && action == GLFW_PRESS) accumulation = !accumulation;
     // N은 main.cpp에서 이미 처리한다. 여기서 다시 반전하면 안 된다.
-    // Space 흔들기 기능은 기본 눈 내리기 테스트 후 추가한다.
+    // 오른쪽 드래그는 update()에서 읽으므로 키 콜백 변경이 필요 없다.
 }
 
 void render(const RenderContext& context, const SceneState& state) {
+    renderSurfaces(context, state);
+    renderHouseLight(context, state);
     if (!state.snowEnabled || !snowVAO || !context.program || particles.empty()) return;
 
     // 공통 셰이더의 정점 형식을 그대로 사용한다.
@@ -165,6 +408,9 @@ void render(const RenderContext& context, const SceneState& state) {
 
 void reset(SceneState& state) {
     state.snowEnabled = false;
+    snowDepth = 0.0f;
+    accumulation = true;
+    state.domeAlpha = .22f;
     resetParticles();
     // R키는 초기화만 수행한다. VAO/VBO를 다시 생성하지 않는다.
     // 현재 공통 인터페이스에는 종료 함수가 없으므로 GPU 객체는
