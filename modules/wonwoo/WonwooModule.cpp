@@ -1,7 +1,7 @@
 #include "WonwooModule.h"
 #include "Geometry.h"
 #include <iostream>
-#include "../../external/include/glm/gtc/type_ptr.hpp"
+#include <GL/glm/gtc/type_ptr.hpp>
 #include <cmath>
 #include <GL/glfw3.h>
 #include <cstddef>
