@@ -1,0 +1,7 @@
+<Solution>
+  <Configurations>
+    <Platform Name="x64" />
+    <Platform Name="x86" />
+  </Configurations>
+  <Project Path="SnowDome.vcxproj" Id="79ddc346-c205-4902-b5d1-ab3f0f3b642c" />
+</Solution>
