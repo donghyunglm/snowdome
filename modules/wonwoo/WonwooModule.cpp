@@ -228,10 +228,21 @@ void main(){
         GLint ok = 0;glGetProgramiv(prog, GL_LINK_STATUS, &ok);if (!ok) { char log[2048] = {};glGetProgramInfoLog(prog, 2048, nullptr, log);std::cerr << log << '\n';glDeleteProgram(prog);return; }surfaceProgram = prog;
         GLint vao = 0, vbo = 0, active = 0, tex = 0, unpack = 0;glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vao);glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &vbo);glGetIntegerv(GL_ACTIVE_TEXTURE, &active);glActiveTexture(GL_TEXTURE0);glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex);glGetIntegerv(GL_UNPACK_ALIGNMENT, &unpack);glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
         std::vector<Vertex> meshes[3] = { Geometry::makeBox(),Geometry::makeCone(),{} };
-        // Only the top of the original ground is covered; its side faces remain intact.
-        auto groundPoint = [](int x, int z) { float u = float(x) / GroundGrid, v = float(z) / GroundGrid; return Vertex{{u - .5f, 0, v - .5f}, {0,1,0}, {u,v}}; };
-        for (int z = 0; z < GroundGrid; ++z) for (int x = 0; x < GroundGrid; ++x) {
-            Vertex a=groundPoint(x,z), b=groundPoint(x,z+1), c=groundPoint(x+1,z+1), d=groundPoint(x+1,z);
+        // Build a radial disk instead of a square grid so the snowy town has a clean round edge.
+        constexpr int RadialSteps = GroundGrid / 2;
+        constexpr int AngularSteps = GroundGrid * 2;
+        auto groundPoint = [](int ring, int segment) {
+            const float angle = 6.2831853f * segment / AngularSteps;
+            const float radius = .5f * ring / RadialSteps;
+            const float x = radius * std::cos(angle), z = radius * std::sin(angle);
+            return Vertex{{x,0,z},{0,1,0},{x+.5f,z+.5f}};
+        };
+        const Vertex diskCenter{{0,0,0},{0,1,0},{.5f,.5f}};
+        for (int i=0;i<AngularSteps;++i)
+            meshes[2].insert(meshes[2].end(), {diskCenter,groundPoint(1,i+1),groundPoint(1,i)});
+        for (int ring=1;ring<RadialSteps;++ring) for (int i=0;i<AngularSteps;++i) {
+            const Vertex a=groundPoint(ring,i), b=groundPoint(ring,i+1);
+            const Vertex c=groundPoint(ring+1,i+1), d=groundPoint(ring+1,i);
             meshes[2].insert(meshes[2].end(), {a,b,c,a,c,d});
         }
         groundVertices = meshes[2];
@@ -269,7 +280,7 @@ void main(){
         glUniformMatrix4fv(loc("view"), 1, GL_FALSE, glm::value_ptr(*ctx.view));glUniformMatrix4fv(loc("projection"), 1, GL_FALSE, glm::value_ptr(*ctx.projection));glUniform1i(loc("tex"), 0);glUniform1i(loc("night"), state.night);glUniform1i(loc("lamp"), state.houseLight);glUniform1f(loc("depth"), snowDepth);
         // Compute each grid point once, then share heights and normals between triangles.
         constexpr int side = GroundGrid + 1;
-        const float groundWidth = state.firstPerson ? 24.0f : 9.4f;
+        const float groundWidth = state.firstPerson ? 26.4f : 9.4f;
         const float cell = groundWidth / GroundGrid;
         std::vector<float> heights(side * side);
         std::vector<float> trailGrid(side * side);
@@ -302,7 +313,10 @@ void main(){
         glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(oldBuffer));
         const glm::vec3 positions[3] = { { -.8f,.55f,0 },{ -.8f,1.45f,0 },{ 0,-.045f + snowDepth,0 } };
         const glm::vec3 scales[3] = { { 1.7f,1.1f,1.45f },{ 1.35f,.85f,1.3f },{ groundWidth,1,groundWidth } };
-        for (int k = 0;k < 3;++k) { glm::mat4 m = glm::scale(glm::translate(glm::mat4(1), positions[k]), scales[k]);glUniformMatrix4fv(loc("model"), 1, GL_FALSE, glm::value_ptr(m));glUniform1i(loc("kind"), k);glBindTexture(GL_TEXTURE_2D, surfaceTex[k]);glBindVertexArray(surfaceVAO[k]);glDrawArrays(GL_TRIANGLES, 0, surfaceCount[k]); }
+        for (int k = 0;k < 3;++k) {
+            if (state.firstPerson && k < 2) continue;
+            glm::mat4 m = glm::scale(glm::translate(glm::mat4(1), positions[k]), scales[k]);glUniformMatrix4fv(loc("model"), 1, GL_FALSE, glm::value_ptr(m));glUniform1i(loc("kind"), k);glBindTexture(GL_TEXTURE_2D, surfaceTex[k]);glBindVertexArray(surfaceVAO[k]);glDrawArrays(GL_TRIANGLES, 0, surfaceCount[k]);
+        }
         glPolygonOffset(factor, units);if (!offset)glDisable(GL_POLYGON_OFFSET_FILL);glBindTexture(GL_TEXTURE_2D, tex);glActiveTexture(active);glBindVertexArray(vao);glUseProgram(prog);
     }
 

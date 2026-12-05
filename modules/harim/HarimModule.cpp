@@ -23,14 +23,29 @@ void addTrack(glm::vec2 p) {
 // XZ positions use the same coordinates as the house and tree in main.cpp.
 bool collides(glm::vec2 p) {
     const float snowmanRadius = 0.204f;
-    const glm::vec2 houseMin(-1.65f, -0.725f), houseMax(0.05f, 0.725f);
-    glm::vec2 closest(glm::clamp(p.x, houseMin.x, houseMax.x), glm::clamp(p.y, houseMin.y, houseMax.y));
-    glm::vec2 delta = p - closest;
-    if (glm::dot(delta, delta) < snowmanRadius * snowmanRadius) return true;
-    const glm::vec2 treeCenter(1.55f, -0.5f);
-    delta = p - treeCenter;
-    const float treeClearance = snowmanRadius + 0.85f;
-    return glm::dot(delta, delta) < treeClearance * treeClearance;
+    auto hitsHouse = [&](glm::vec2 center, glm::vec2 halfSize) {
+        const glm::vec2 closest(glm::clamp(p.x, center.x-halfSize.x, center.x+halfSize.x),
+                                glm::clamp(p.y, center.y-halfSize.y, center.y+halfSize.y));
+        const glm::vec2 delta = p - closest;
+        return glm::dot(delta, delta) < snowmanRadius * snowmanRadius;
+    };
+    auto hitsTree = [&](glm::vec2 center, float trunkRadius) {
+        const glm::vec2 delta = p - center;
+        const float clearance = snowmanRadius + trunkRadius;
+        return glm::dot(delta, delta) < clearance * clearance;
+    };
+    if (hitsHouse({-.8f,0.0f},{.85f,.725f}) || hitsTree({1.55f,-.5f},.85f)) return true;
+    const glm::vec2 homes[]={{0,3.2f},{4.68f,.5f},{4.68f,-4.9f},
+                             {0,-7.6f},{-4.68f,-4.9f},{-4.68f,.5f}};
+    for (const auto& home : homes)
+        if (hitsHouse(home,{.76f,.96f})) return true;
+    if (hitsTree({0.0f,-2.2f},.55f)) return true;
+    for (int i=0;i<8;++i) {
+        const float angle=6.2831853f*i/8.0f;
+        const glm::vec2 tree(std::sin(angle)*10.7f,-2.2f+std::cos(angle)*10.7f);
+        if (hitsTree(tree,.14f)) return true;
+    }
+    return false;
 }
 }
 namespace Harim {
@@ -40,6 +55,47 @@ void update(SceneState& state, float deltaTime) {
     tracks.erase(std::remove_if(tracks.begin(), tracks.end(), [](const Track& t) {
         return elapsedSeconds - t.createdAt >= TrackLifetime;
     }), tracks.end());
+    const float dt = glm::clamp(deltaTime, 0.0f, 0.1f);
+    glm::vec2 center(state.snowmanPosition.x + 0.35f, state.snowmanPosition.z + 1.55f);
+
+    if (state.firstPerson && state.trainCarIndex >= 0) {
+        const float angle = state.timeSeconds * Village::TrainAngularSpeed - state.trainCarIndex * .34f;
+        center = {std::sin(angle)*Village::TrainRadius,
+                  Village::PlazaCenterZ + std::cos(angle)*Village::TrainRadius};
+        state.snowmanPosition = glm::vec3(center.x-.35f,0.0f,center.y-1.55f);
+        state.jumpHeight = Village::TrainDeckHeight;
+        state.jumpVelocity = 0.0f;
+        return;
+    }
+
+    if (state.firstPerson && state.jumpVelocity != 0.0f) {
+        const float previousHeight = state.jumpHeight;
+        state.jumpVelocity -= 15.0f * dt;
+        state.jumpHeight += state.jumpVelocity * dt;
+        if (state.jumpVelocity < 0.0f && previousHeight > Village::TrainDeckHeight &&
+            state.jumpHeight <= Village::TrainDeckHeight) {
+            float nearest = 1.15f * 1.15f;
+            int nearestCar = -1;
+            glm::vec2 nearestPosition(0.0f);
+            for (int car=0;car<3;++car) {
+                const float angle=state.timeSeconds*Village::TrainAngularSpeed-car*.34f;
+                const glm::vec2 carPosition(std::sin(angle)*Village::TrainRadius,
+                    Village::PlazaCenterZ+std::cos(angle)*Village::TrainRadius);
+                const float distance=glm::dot(center-carPosition,center-carPosition);
+                if(distance<nearest){nearest=distance;nearestCar=car;nearestPosition=carPosition;}
+            }
+            if(nearestCar>=0){
+                state.trainCarIndex=nearestCar;
+                center=nearestPosition;
+                state.snowmanPosition=glm::vec3(center.x-.35f,0.0f,center.y-1.55f);
+                state.jumpHeight=Village::TrainDeckHeight;
+                state.jumpVelocity=0.0f;
+                return;
+            }
+        }
+        if(state.jumpHeight<=0.0f){state.jumpHeight=0.0f;state.jumpVelocity=0.0f;}
+    }
+
     glm::vec3 direction(float(rightKey) - float(leftKey), 0.0f, float(backKey) - float(forwardKey));
     if (state.firstPerson) {
         const glm::vec3 forward(std::cos(state.firstPersonYaw), 0.0f, std::sin(state.firstPersonYaw));
@@ -49,8 +105,7 @@ void update(SceneState& state, float deltaTime) {
     const float length = glm::length(direction);
     if (length == 0.0f) return;
     // Position is an offset from the original snowman location.
-    glm::vec3 step = direction / length * (2.0f * std::min(std::max(deltaTime, 0.0f), 0.1f));
-    glm::vec2 center(state.snowmanPosition.x + 0.35f, state.snowmanPosition.z + 1.55f);
+    glm::vec3 step = direction / length * (2.0f * dt);
     const glm::vec2 previous = center;
     // Apply each axis separately so diagonal movement can slide along walls.
     glm::vec2 candidate = center + glm::vec2(step.x, 0.0f);
@@ -72,9 +127,14 @@ void update(SceneState& state, float deltaTime) {
         distanceSinceTrack += remaining;
     }
 }
-void onKey(SceneState&, int key, int action) {
+void onKey(SceneState& state, int key, int action) {
     if (action != GLFW_PRESS && action != GLFW_RELEASE) return;
     const bool down = action == GLFW_PRESS;
+    if(key==GLFW_KEY_SPACE && down && state.firstPerson){
+        if(state.trainCarIndex>=0){state.trainCarIndex=-1;state.jumpVelocity=7.0f;}
+        else if(state.jumpHeight<=0.001f && state.jumpVelocity<=0.0f) state.jumpVelocity=7.0f;
+        return;
+    }
     switch (key) {
     case GLFW_KEY_W: forwardKey = down; break;
     case GLFW_KEY_S: backKey = down; break;
