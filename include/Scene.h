@@ -3,6 +3,13 @@
 #include <GL/glm/gtc/matrix_transform.hpp>
 #include "Mesh.h"
 
+namespace Village {
+constexpr float PlazaCenterZ = -2.2f;
+constexpr float TrainRadius = 9.1f;
+constexpr float TrainAngularSpeed = 0.12f;
+constexpr float TrainDeckHeight = 0.72f;
+}
+
 struct SceneState {
     float timeSeconds = 0.0f;
     float deltaTime = 0.0f;
@@ -10,6 +17,12 @@ struct SceneState {
     bool houseLight = true;
     bool snowEnabled = false;
     bool autoTour = false;
+    bool firstPerson = false;
+    float firstPersonYaw = -1.5707963f;
+    float firstPersonPitch = 0.0f;
+    float jumpHeight = 0.0f;
+    float jumpVelocity = 0.0f;
+    int trainCarIndex = -1;
     bool domeVisible = true;
     float domeAlpha = 0.22f;
     glm::vec3 snowmanPosition{0.0f, 0.0f, 0.0f};
