@@ -191,9 +191,9 @@ namespace {
     }
 
     // Module-local textured surfaces: no changes to shared GLSL or Vertex.
-    GLuint surfaceProgram = 0, surfaceVAO[3] = {}, surfaceVBO[3] = {}, surfaceTex[3] = {};
+    GLuint surfaceProgram = 0, surfaceVAO[3] = {}, surfaceVBO[3] = {}, surfaceTex[3] = {}, trailVBO = 0;
     GLsizei surfaceCount[3] = {};
-    constexpr int GroundGrid = 120;
+    constexpr int GroundGrid = 200;
     std::vector<Vertex> groundVertices;
     bool accumulation = true;
     constexpr float MaxSnowDepth = .30f;
@@ -205,16 +205,17 @@ namespace {
     void initializeSurfaces() {
         if (surfaceProgram) return;
         const char* vs = R"GLSL(#version 330 core
-layout(location=0) in vec3 p; layout(location=1) in vec3 n; layout(location=2) in vec2 uv;
-uniform mat4 model,view,projection; out vec3 world,N; out vec2 texUV;
-void main(){vec4 w=model*vec4(p,1);world=w.xyz;N=mat3(transpose(inverse(model)))*n;texUV=uv;gl_Position=projection*view*w;}
+layout(location=0) in vec3 p; layout(location=1) in vec3 n; layout(location=2) in vec2 uv; layout(location=3) in float trail;
+uniform mat4 model,view,projection; out vec3 world,N; out vec2 texUV; out float trailAmount;
+void main(){vec4 w=model*vec4(p,1);world=w.xyz;N=mat3(transpose(inverse(model)))*n;texUV=uv;trailAmount=trail;gl_Position=projection*view*w;}
 )GLSL";
         const char* fs = R"GLSL(#version 330 core
-in vec3 world,N; in vec2 texUV; out vec4 color;
+in vec3 world,N; in vec2 texUV; in float trailAmount; out vec4 color;
 uniform sampler2D tex; uniform int night, lamp, kind; uniform float depth;
 void main(){
  vec3 normal=normalize(N); vec3 base=texture(tex,texUV).rgb;
  if(kind==2 && depth>0.0) base=mix(base,vec3(.98,.99,1),clamp(depth/.045,0,1)*.6);
+ if(kind==2 && trailAmount>0.0) base=mix(base,vec3(.56,.70,.79),clamp(trailAmount*.78,0,.72));
  vec3 light=night!=0?vec3(.20,.28,.48):vec3(.40,.43,.46);
  light+=(night!=0?vec3(.18,.22,.36):vec3(.85,.81,.72))*max(dot(normal,normalize(vec3(.4,1,.3))),0.0);
  if(lamp!=0){for(int i=0;i<2;i++){vec3 d=vec3(i==0?-1.28:-.3,.68,.82)-world;float r=length(d);light+=vec3(1,.53,.15)*max(dot(normal,d/max(r,.001)),0.0)/(1+3*r*r)*(night!=0?1.6:.65);}}
@@ -235,6 +236,12 @@ void main(){
         }
         groundVertices = meshes[2];
         glGenVertexArrays(3, surfaceVAO);glGenBuffers(3, surfaceVBO);glGenTextures(3, surfaceTex);
+        glGenBuffers(1, &trailVBO);
+        glBindVertexArray(surfaceVAO[2]);
+        glBindBuffer(GL_ARRAY_BUFFER, trailVBO);
+        glBufferData(GL_ARRAY_BUFFER, groundVertices.size() * sizeof(float), nullptr, GL_DYNAMIC_DRAW);
+        glVertexAttribPointer(3, 1, GL_FLOAT, GL_FALSE, sizeof(float), nullptr);
+        glEnableVertexAttribArray(3);
         std::mt19937 rng(781);std::uniform_int_distribution<int> noise(-12, 12);
         constexpr int S = 128;
         for (int k = 0;k < 3;++k) {
@@ -262,10 +269,16 @@ void main(){
         glUniformMatrix4fv(loc("view"), 1, GL_FALSE, glm::value_ptr(*ctx.view));glUniformMatrix4fv(loc("projection"), 1, GL_FALSE, glm::value_ptr(*ctx.projection));glUniform1i(loc("tex"), 0);glUniform1i(loc("night"), state.night);glUniform1i(loc("lamp"), state.houseLight);glUniform1f(loc("depth"), snowDepth);
         // Compute each grid point once, then share heights and normals between triangles.
         constexpr int side = GroundGrid + 1;
-        const float cell = 9.4f / GroundGrid;
+        const float groundWidth = state.firstPerson ? 24.0f : 9.4f;
+        const float cell = groundWidth / GroundGrid;
         std::vector<float> heights(side * side);
-        for (int z = 0; z < side; ++z) for (int x = 0; x < side; ++x)
-            heights[z * side + x] = Harim::snowIndentation(glm::vec2(-4.7f + x * cell, -4.7f + z * cell), snowDepth);
+        std::vector<float> trailGrid(side * side);
+        for (int z = 0; z < side; ++z) for (int x = 0; x < side; ++x) {
+            const glm::vec2 point(-groundWidth * .5f + x * cell, -groundWidth * .5f + z * cell);
+            heights[z * side + x] = Harim::snowIndentation(point, snowDepth);
+            trailGrid[z * side + x] = Harim::snowTrailAmount(point);
+        }
+        std::vector<float> trailVertices(groundVertices.size());
         for (auto& vertex : groundVertices) {
             const int x = glm::clamp(int(vertex.uv.x * GroundGrid + .5f), 0, GroundGrid);
             const int z = glm::clamp(int(vertex.uv.y * GroundGrid + .5f), 0, GroundGrid);
@@ -274,14 +287,21 @@ void main(){
             const float dx = (heights[z * side + xr] - heights[z * side + xl]) / ((xr-xl) * cell);
             const float dz = (heights[zr * side + x] - heights[zl * side + x]) / ((zr-zl) * cell);
             vertex.position.y = -heights[z * side + x];
-            vertex.normal = glm::normalize(glm::vec3(dx * 9.4f, 1.0f, dz * 9.4f));
+            vertex.normal = glm::normalize(glm::vec3(dx * groundWidth, 1.0f, dz * groundWidth));
+        }
+        for (size_t i = 0; i < groundVertices.size(); ++i) {
+            const int x = glm::clamp(int(groundVertices[i].uv.x * GroundGrid + .5f), 0, GroundGrid);
+            const int z = glm::clamp(int(groundVertices[i].uv.y * GroundGrid + .5f), 0, GroundGrid);
+            trailVertices[i] = trailGrid[z * side + x];
         }
         GLint oldBuffer = 0; glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &oldBuffer);
         glBindBuffer(GL_ARRAY_BUFFER, surfaceVBO[2]);
         glBufferSubData(GL_ARRAY_BUFFER, 0, groundVertices.size() * sizeof(Vertex), groundVertices.data());
+        glBindBuffer(GL_ARRAY_BUFFER, trailVBO);
+        glBufferSubData(GL_ARRAY_BUFFER, 0, trailVertices.size() * sizeof(float), trailVertices.data());
         glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(oldBuffer));
         const glm::vec3 positions[3] = { { -.8f,.55f,0 },{ -.8f,1.45f,0 },{ 0,-.045f + snowDepth,0 } };
-        const glm::vec3 scales[3] = { { 1.7f,1.1f,1.45f },{ 1.35f,.85f,1.3f },{ 9.4f,1,9.4f } };
+        const glm::vec3 scales[3] = { { 1.7f,1.1f,1.45f },{ 1.35f,.85f,1.3f },{ groundWidth,1,groundWidth } };
         for (int k = 0;k < 3;++k) { glm::mat4 m = glm::scale(glm::translate(glm::mat4(1), positions[k]), scales[k]);glUniformMatrix4fv(loc("model"), 1, GL_FALSE, glm::value_ptr(m));glUniform1i(loc("kind"), k);glBindTexture(GL_TEXTURE_2D, surfaceTex[k]);glBindVertexArray(surfaceVAO[k]);glDrawArrays(GL_TRIANGLES, 0, surfaceCount[k]); }
         glPolygonOffset(factor, units);if (!offset)glDisable(GL_POLYGON_OFFSET_FILL);glBindTexture(GL_TEXTURE_2D, tex);glActiveTexture(active);glBindVertexArray(vao);glUseProgram(prog);
     }

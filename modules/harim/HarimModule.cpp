@@ -9,15 +9,15 @@
 
 namespace {
 bool forwardKey = false, backKey = false, leftKey = false, rightKey = false;
-struct Track { glm::vec2 position; float depth; float distance; };
+struct Track { glm::vec2 position; float depth; float createdAt; };
 std::vector<Track> tracks;
 float distanceSinceTrack = 0.0f;
-float totalDistance = 0.0f;
+float elapsedSeconds = 0.0f;
 constexpr float TrackSpacing = 0.07f;
-constexpr float TrackLength = 10.0f;
-constexpr float FadeLength = 0.7f;
-void addTrack(glm::vec2 p, float distance) {
-    tracks.push_back({p, Wonwoo::snowSurfaceDepth(), distance});
+constexpr float TrackLifetime = 8.0f;
+constexpr float TrackFadeDuration = 4.0f;
+void addTrack(glm::vec2 p) {
+    tracks.push_back({p, Wonwoo::snowSurfaceDepth(), elapsedSeconds});
 }
 
 // XZ positions use the same coordinates as the house and tree in main.cpp.
@@ -36,6 +36,10 @@ bool collides(glm::vec2 p) {
 namespace Harim {
 void initialize(SceneState&) {}
 void update(SceneState& state, float deltaTime) {
+    elapsedSeconds += std::max(deltaTime, 0.0f);
+    tracks.erase(std::remove_if(tracks.begin(), tracks.end(), [](const Track& t) {
+        return elapsedSeconds - t.createdAt >= TrackLifetime;
+    }), tracks.end());
     glm::vec3 direction(float(rightKey) - float(leftKey), 0.0f, float(backKey) - float(forwardKey));
     if (state.firstPerson) {
         const glm::vec3 forward(std::cos(state.firstPersonYaw), 0.0f, std::sin(state.firstPersonYaw));
@@ -50,25 +54,22 @@ void update(SceneState& state, float deltaTime) {
     const glm::vec2 previous = center;
     // Apply each axis separately so diagonal movement can slide along walls.
     glm::vec2 candidate = center + glm::vec2(step.x, 0.0f);
-    if (glm::length(candidate) <= 4.0f && !collides(candidate)) center = candidate;
+    if (glm::length(candidate) <= (state.firstPerson ? 10.8f : 4.0f) && !collides(candidate)) center = candidate;
     candidate = center + glm::vec2(0.0f, step.z);
-    if (glm::length(candidate) <= 4.0f && !collides(candidate)) center = candidate;
+    if (glm::length(candidate) <= (state.firstPerson ? 10.8f : 4.0f) && !collides(candidate)) center = candidate;
     state.snowmanPosition = glm::vec3(center.x - 0.35f, 0.0f, center.y - 1.55f);
     const glm::vec2 movement = center - previous;
     const float traveled = glm::length(movement);
     if (traveled > 0.00001f) {
         const glm::vec2 dir = movement / traveled;
-        const float startDistance = totalDistance;
-        totalDistance += traveled;
         float remaining = traveled;
         glm::vec2 position = previous;
         while (distanceSinceTrack + remaining >= TrackSpacing) {
             const float needed = TrackSpacing - distanceSinceTrack;
             position += dir * needed; remaining -= needed;
-            addTrack(position, startDistance + traveled - remaining); distanceSinceTrack = 0.0f;
+            addTrack(position); distanceSinceTrack = 0.0f;
         }
         distanceSinceTrack += remaining;
-        tracks.erase(std::remove_if(tracks.begin(), tracks.end(), [](const Track& t) { return totalDistance - t.distance >= TrackLength; }), tracks.end());
     }
 }
 void onKey(SceneState&, int key, int action) {
@@ -81,6 +82,21 @@ void onKey(SceneState&, int key, int action) {
     case GLFW_KEY_D: rightKey = down; break;
     }
 }
+float snowTrailAmount(glm::vec2 point) {
+    float amount = 0.0f;
+    for (const auto& track : tracks) {
+        const glm::vec2 d = point - track.position;
+        if (std::abs(d.x) > .26f || std::abs(d.y) > .26f) continue;
+        const float r = glm::length(d) / .26f;
+        if (r >= 1.0f) continue;
+        const float shape = 1.0f - r * r;
+        const float age = elapsedSeconds - track.createdAt;
+        const float fadeStart = TrackLifetime - TrackFadeDuration;
+        const float fade = age <= fadeStart ? 1.0f : glm::clamp((TrackLifetime - age) / TrackFadeDuration, 0.0f, 1.0f);
+        amount = glm::max(amount, shape * shape * fade);
+    }
+    return amount;
+}
 float snowIndentation(glm::vec2 point, float snow) {
     float depth = 0.0f;
     for (const auto& track : tracks) {
@@ -90,7 +106,9 @@ float snowIndentation(glm::vec2 point, float snow) {
         if (r >= 1.0f) continue;
         const float shape = (1.0f - r * r);
         const float covered = glm::max(0.0f, snow - track.depth);
-        const float fade = glm::clamp((TrackLength - (totalDistance - track.distance)) / FadeLength, 0.0f, 1.0f);
+        const float age = elapsedSeconds - track.createdAt;
+        const float fadeStart = TrackLifetime - TrackFadeDuration;
+        const float fade = age <= fadeStart ? 1.0f : glm::clamp((TrackLifetime - age) / TrackFadeDuration, 0.0f, 1.0f);
         depth = glm::max(depth, glm::max(0.0f, .075f * shape * shape - covered) * fade);
     }
     return depth;
@@ -100,7 +118,7 @@ void render(const RenderContext&, const SceneState&) {}
 void reset(SceneState& state) {
     state.snowmanPosition = glm::vec3(0.0f);
     forwardKey = backKey = leftKey = rightKey = false;
-    tracks.clear(); distanceSinceTrack = 0.0f; totalDistance = 0.0f;
+    tracks.clear(); distanceSinceTrack = 0.0f; elapsedSeconds = 0.0f;
 }
 void shutdown() {}
 }
