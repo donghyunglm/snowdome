@@ -8,7 +8,7 @@ bool forwardKey = false, backKey = false, leftKey = false, rightKey = false;
 
 // XZ positions use the same coordinates as the house and tree in main.cpp.
 bool collides(glm::vec2 p) {
-    const float snowmanRadius = 0.55f;
+    const float snowmanRadius = 0.204f;
     const glm::vec2 houseMin(-1.65f, -0.725f), houseMax(0.05f, 0.725f);
     glm::vec2 closest(glm::clamp(p.x, houseMin.x, houseMax.x), glm::clamp(p.y, houseMin.y, houseMax.y));
     glm::vec2 delta = p - closest;
@@ -23,6 +23,11 @@ namespace Harim {
 void initialize(SceneState&) {}
 void update(SceneState& state, float deltaTime) {
     glm::vec3 direction(float(rightKey) - float(leftKey), 0.0f, float(backKey) - float(forwardKey));
+    if (state.firstPerson) {
+        const glm::vec3 forward(std::cos(state.firstPersonYaw), 0.0f, std::sin(state.firstPersonYaw));
+        const glm::vec3 right(-forward.z, 0.0f, forward.x);
+        direction = right * direction.x - forward * direction.z;
+    }
     const float length = glm::length(direction);
     if (length == 0.0f) return;
     // Position is an offset from the original snowman location.

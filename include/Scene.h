@@ -10,6 +10,9 @@ struct SceneState {
     bool houseLight = true;
     bool snowEnabled = false;
     bool autoTour = false;
+    bool firstPerson = false;
+    float firstPersonYaw = -1.5707963f;
+    float firstPersonPitch = 0.0f;
     bool domeVisible = true;
     float domeAlpha = 0.22f;
     glm::vec3 snowmanPosition{0.0f, 0.0f, 0.0f};
