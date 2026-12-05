@@ -1,4 +1,5 @@
 #include "WonwooModule.h"
+#include "harim/HarimModule.h"
 #include "Geometry.h"
 #include <iostream>
 #include <GL/glm/gtc/type_ptr.hpp>
@@ -192,6 +193,8 @@ namespace {
     // Module-local textured surfaces: no changes to shared GLSL or Vertex.
     GLuint surfaceProgram = 0, surfaceVAO[3] = {}, surfaceVBO[3] = {}, surfaceTex[3] = {};
     GLsizei surfaceCount[3] = {};
+    constexpr int GroundGrid = 120;
+    std::vector<Vertex> groundVertices;
     bool accumulation = true;
     constexpr float MaxSnowDepth = .30f;
     GLuint compileSurface(GLenum type, const char* source) {
@@ -225,8 +228,12 @@ void main(){
         GLint vao = 0, vbo = 0, active = 0, tex = 0, unpack = 0;glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vao);glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &vbo);glGetIntegerv(GL_ACTIVE_TEXTURE, &active);glActiveTexture(GL_TEXTURE0);glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex);glGetIntegerv(GL_UNPACK_ALIGNMENT, &unpack);glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
         std::vector<Vertex> meshes[3] = { Geometry::makeBox(),Geometry::makeCone(),{} };
         // Only the top of the original ground is covered; its side faces remain intact.
-        Vertex a{ { -.5f,0,-.5f },{ 0,1,0 },{ 0,0 } }, b{ { -.5f,0,.5f },{ 0,1,0 },{ 0,1 } }, c{ { .5f,0,.5f },{ 0,1,0 },{ 1,1 } }, d{ { .5f,0,-.5f },{ 0,1,0 },{ 1,0 } };
-        meshes[2] = { a,b,c,a,c,d };
+        auto groundPoint = [](int x, int z) { float u = float(x) / GroundGrid, v = float(z) / GroundGrid; return Vertex{{u - .5f, 0, v - .5f}, {0,1,0}, {u,v}}; };
+        for (int z = 0; z < GroundGrid; ++z) for (int x = 0; x < GroundGrid; ++x) {
+            Vertex a=groundPoint(x,z), b=groundPoint(x,z+1), c=groundPoint(x+1,z+1), d=groundPoint(x+1,z);
+            meshes[2].insert(meshes[2].end(), {a,b,c,a,c,d});
+        }
+        groundVertices = meshes[2];
         glGenVertexArrays(3, surfaceVAO);glGenBuffers(3, surfaceVBO);glGenTextures(3, surfaceTex);
         std::mt19937 rng(781);std::uniform_int_distribution<int> noise(-12, 12);
         constexpr int S = 128;
@@ -253,6 +260,26 @@ void main(){
         GLboolean offset = glIsEnabled(GL_POLYGON_OFFSET_FILL);GLfloat factor = 0, units = 0;glGetFloatv(GL_POLYGON_OFFSET_FACTOR, &factor);glGetFloatv(GL_POLYGON_OFFSET_UNITS, &units);glEnable(GL_POLYGON_OFFSET_FILL);glPolygonOffset(-1, -2);
         glUseProgram(surfaceProgram);auto loc = [](const char* n) {return glGetUniformLocation(surfaceProgram, n);};
         glUniformMatrix4fv(loc("view"), 1, GL_FALSE, glm::value_ptr(*ctx.view));glUniformMatrix4fv(loc("projection"), 1, GL_FALSE, glm::value_ptr(*ctx.projection));glUniform1i(loc("tex"), 0);glUniform1i(loc("night"), state.night);glUniform1i(loc("lamp"), state.houseLight);glUniform1f(loc("depth"), snowDepth);
+        // Compute each grid point once, then share heights and normals between triangles.
+        constexpr int side = GroundGrid + 1;
+        const float cell = 9.4f / GroundGrid;
+        std::vector<float> heights(side * side);
+        for (int z = 0; z < side; ++z) for (int x = 0; x < side; ++x)
+            heights[z * side + x] = Harim::snowIndentation(glm::vec2(-4.7f + x * cell, -4.7f + z * cell), snowDepth);
+        for (auto& vertex : groundVertices) {
+            const int x = glm::clamp(int(vertex.uv.x * GroundGrid + .5f), 0, GroundGrid);
+            const int z = glm::clamp(int(vertex.uv.y * GroundGrid + .5f), 0, GroundGrid);
+            const int xl = glm::max(0, x-1), xr = glm::min(GroundGrid, x+1);
+            const int zl = glm::max(0, z-1), zr = glm::min(GroundGrid, z+1);
+            const float dx = (heights[z * side + xr] - heights[z * side + xl]) / ((xr-xl) * cell);
+            const float dz = (heights[zr * side + x] - heights[zl * side + x]) / ((zr-zl) * cell);
+            vertex.position.y = -heights[z * side + x];
+            vertex.normal = glm::normalize(glm::vec3(dx * 9.4f, 1.0f, dz * 9.4f));
+        }
+        GLint oldBuffer = 0; glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &oldBuffer);
+        glBindBuffer(GL_ARRAY_BUFFER, surfaceVBO[2]);
+        glBufferSubData(GL_ARRAY_BUFFER, 0, groundVertices.size() * sizeof(Vertex), groundVertices.data());
+        glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(oldBuffer));
         const glm::vec3 positions[3] = { { -.8f,.55f,0 },{ -.8f,1.45f,0 },{ 0,-.045f + snowDepth,0 } };
         const glm::vec3 scales[3] = { { 1.7f,1.1f,1.45f },{ 1.35f,.85f,1.3f },{ 9.4f,1,9.4f } };
         for (int k = 0;k < 3;++k) { glm::mat4 m = glm::scale(glm::translate(glm::mat4(1), positions[k]), scales[k]);glUniformMatrix4fv(loc("model"), 1, GL_FALSE, glm::value_ptr(m));glUniform1i(loc("kind"), k);glBindTexture(GL_TEXTURE_2D, surfaceTex[k]);glBindVertexArray(surfaceVAO[k]);glDrawArrays(GL_TRIANGLES, 0, surfaceCount[k]); }
@@ -269,6 +296,7 @@ void main(){
 }
 
 namespace Wonwoo {
+    float snowSurfaceDepth() { return snowDepth; }
 
     void initialize(SceneState&) {
         initializeHouseLight();
